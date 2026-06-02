@@ -1,0 +1,403 @@
+// SPDX-License-Identifier: MIT    
+pragma solidity ^0.8.20;    
+    
+import "@openzeppelin/contracts/utils/Pausable.sol";    
+import "@openzeppelin/contracts/access/Ownable.sol";    
+import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";    
+    
+interface IERC20 {    
+    function transfer(address to, uint256 amount) external returns (bool);    
+    function transferFrom(address from, address to, uint256 amount) external returns (bool);    
+    function balanceOf(address account) external view returns (uint256);    
+    function decimals() external view returns (uint8);    
+}    
+    
+contract DimeXBinaryMaster is Pausable, Ownable, ReentrancyGuard {    
+    IERC20 public usdt;    
+    uint256 public tokenUnit;    
+    
+    // --- ADMIN CONFIGURATIONS ---    
+    uint256 public MIN_DEPOSIT;           
+    uint256 public MIN_WITHDRAWAL;        
+    uint256 public ROI_DAYS = 200;                    
+    uint256 public ROI_BPS = 100;                 // 1% Daily (100 BPS)    
+    uint256 public DIRECT_BPS = 500;              // 5% Direct Referral    
+    uint256 public BINARY_BPS = 1000;             // 10% Binary Bonus    
+    uint256 public INCOME_CAP_MULT = 4;           // 4X Income Cap    
+    uint256 public SERVICE_CHARGE_BPS = 1000;     // 10% Service Charge    
+        
+    address public treasuryWallet;    
+    
+    // --- GLOBAL STATISTICS ---    
+    uint256 public totalDeposits;    
+    uint256 public totalWithdrawals;    
+    uint256 public totalROIPaid;    
+    uint256 public totalDirectPaid;    
+    uint256 public totalBinaryPaid;    
+    uint256 public totalBusinessVolume;    
+    uint256 public activeMembersCount;    
+    
+    // --- DATA STRUCTURES ---    
+    struct DepositRecord {    
+        uint256 amount;    
+        uint256 start;    
+        uint256 lastClaim;    
+        bool active;    
+    }    
+    
+    struct User {    
+        address referrer;    
+        address parent;                
+        address leftNode;              
+        address rightNode;             
+        uint256 totalDeposited;    
+        uint256 activeDeposits;    
+        uint256 totalEarned;       // Tracked strictly on WITHDRAWAL for 4X Dashboard    
+        uint256 totalWithdrawn;    
+        uint256 roiIncome;    
+        uint256 directIncome;    
+        uint256 binaryIncome;    
+        uint256 availableIncomes;  // Direct + Binary Bonus Wallet Balance    
+        uint256 leftVolume;            
+        uint256 rightVolume;           
+        uint256 totalLeftVolume;       
+        uint256 totalRightVolume;      
+        uint256 directCount;    
+        uint256 leftTeamCount;         
+        uint256 rightTeamCount;        
+    }    
+    
+    mapping(address => User) public users;    
+    mapping(address => DepositRecord[]) public userDeposits;    
+    address[] public membersList;    
+    mapping(address => bool) public isMember;    
+    
+    // --- EVENTS ---    
+    event Registration(address indexed user, address indexed referrer, address indexed parent, bool isLeft);    
+    event DepositLog(address indexed user, uint256 amount, uint256 timestamp);    
+    event WithdrawLog(address indexed user, uint256 grossAmount, uint256 netAmount, uint256 serviceCharge, uint256 timestamp);    
+    event DirectBonusCredited(address indexed referral, address indexed beneficiary, uint256 amount);    
+    event BinaryBonusCredited(address indexed beneficiary, uint256 amount, uint256 remainingLeft, uint256 remainingRight);    
+    
+    constructor(address _usdtToken, address _treasury) Ownable(msg.sender) {    
+        usdt = IERC20(_usdtToken);    
+        uint8 decimals = 18;    
+        try IERC20(_usdtToken).decimals() returns (uint8 d) {    
+            decimals = d;    
+        } catch {}    
+            
+        tokenUnit = 10 ** uint256(decimals);    
+        MIN_DEPOSIT = 50 * tokenUnit;           
+        MIN_WITHDRAWAL = 10 * tokenUnit;    
+        treasuryWallet = _treasury;    
+            
+        // Root Admin Registration    
+        isMember[msg.sender] = true;    
+        membersList.push(msg.sender);    
+        activeMembersCount++;    
+    }    
+    
+    // --- Gas-Optimized Registration & Deposit ---    
+    function deposit(uint256 _amount, address _ref, address _parent, bool isLeftPlacement) external whenNotPaused nonReentrant {    
+        require(_amount >= MIN_DEPOSIT, "Below minimum deposit");    
+        require(usdt.transferFrom(msg.sender, address(this), _amount), "USDT transfer failed");    
+    
+        User storage u = users[msg.sender];    
+    
+        // 1. New Member Struct Placement (Runs ONLY during first deposit / Registration)    
+        if (!isMember[msg.sender]) {    
+            require(isMember[_ref], "Invalid network referrer");    
+            require(isMember[_parent], "Invalid parent node placement");    
+                
+            if(isLeftPlacement) {    
+                require(users[_parent].leftNode == address(0), "Left node already occupied");    
+                users[_parent].leftNode = msg.sender;    
+            } else {    
+                require(users[_parent].rightNode == address(0), "Right node already occupied");    
+                users[_parent].rightNode = msg.sender;    
+            }    
+    
+            membersList.push(msg.sender);    
+            isMember[msg.sender] = true;    
+            activeMembersCount++;    
+    
+            u.referrer = _ref;    
+            u.parent = _parent;    
+            users[_ref].directCount++;    
+    
+            // Traverse up the tree to update Team Count ONLY during new registration    
+            address currentParentNode = _parent;    
+            bool leftFlow = isLeftPlacement;    
+    
+            while(currentParentNode != address(0)) {    
+                if(leftFlow) {    
+                    users[currentParentNode].leftTeamCount++;    
+                } else {    
+                    users[currentParentNode].rightTeamCount++;    
+                }    
+    
+                address nextParent = users[currentParentNode].parent;    
+                if(nextParent != address(0)) {    
+                    leftFlow = (users[nextParent].leftNode == currentParentNode);    
+                }    
+                currentParentNode = nextParent;    
+            }    
+    
+            emit Registration(msg.sender, _ref, _parent, isLeftPlacement);    
+        }    
+    
+        // 2. Process Deposit Staking    
+        userDeposits[msg.sender].push(DepositRecord({    
+            amount: _amount,    
+            start: block.timestamp,    
+            lastClaim: block.timestamp,    
+            active: true    
+        }));    
+    
+        u.totalDeposited += _amount;    
+        u.activeDeposits += _amount;    
+            
+        totalDeposits += _amount;    
+        totalBusinessVolume += _amount;    
+    
+        // 3. Process Instant Bonuses & Deep Lineage Traversal    
+        if (u.referrer != address(0)) {    
+            _payDirectBonus(u.referrer, _amount);    
+        }    
+            
+        if (u.parent != address(0)) {    
+            bool isLeftFlow = (users[u.parent].leftNode == msg.sender);    
+            _updateBinaryVolume(u.parent, _amount, isLeftFlow);    
+        }    
+    
+        emit DepositLog(msg.sender, _amount, block.timestamp);    
+    }    
+    
+    // --- SECURE EARNINGS AND CLAIM WITHDRAWAL ---    
+    function withdraw() external whenNotPaused nonReentrant {    
+        uint256 roiClaimable = getClaimableROI(msg.sender);    
+        User storage u = users[msg.sender];    
+            
+        uint256 totalAvailable = roiClaimable + u.availableIncomes;    
+        require(totalAvailable >= MIN_WITHDRAWAL, "Below minimum withdrawal limit");    
+    
+        uint256 mapCap = u.totalDeposited * INCOME_CAP_MULT;    
+        require(u.totalEarned < mapCap, "4X Income Cap reached");    
+    
+        // Clamp to prevent totalEarned exceeding 4X Cap    
+        if (u.totalEarned + totalAvailable > mapCap) {    
+            totalAvailable = mapCap - u.totalEarned;    
+        }    
+    
+        // Clear ROI Claim Execution States    
+        uint256 allocatedRoiFromClaim = 0;    
+        for (uint256 i = 0; i < userDeposits[msg.sender].length; i++) {    
+            if (userDeposits[msg.sender][i].active) {    
+                uint256 currentClaimable = _calculateSingleDepositROI(userDeposits[msg.sender][i]);    
+                allocatedRoiFromClaim += currentClaimable;    
+                    
+                userDeposits[msg.sender][i].lastClaim = block.timestamp;    
+                if (block.timestamp >= userDeposits[msg.sender][i].start + (ROI_DAYS * 1 days)) {    
+                    userDeposits[msg.sender][i].active = false;    
+                    u.activeDeposits -= userDeposits[msg.sender][i].amount;    
+                }    
+            }    
+        }    
+    
+        // Deduct from wallet based on priority (ROI first, then available bonus incomes)    
+        if (totalAvailable > allocatedRoiFromClaim) {    
+            uint256 bonusWalletDeduction = totalAvailable - allocatedRoiFromClaim;    
+            u.availableIncomes -= bonusWalletDeduction;     
+        } else {    
+            allocatedRoiFromClaim = totalAvailable;    
+        }    
+    
+        u.roiIncome += allocatedRoiFromClaim;    
+        u.totalEarned += totalAvailable; // FIXED: Incremented based on total successfully withdrawn amount    
+        u.totalWithdrawn += totalAvailable;    
+    
+        uint256 serviceCharge = (totalAvailable * SERVICE_CHARGE_BPS) / 10000;    
+        uint256 netPayout = totalAvailable - serviceCharge;    
+    
+        totalWithdrawals += netPayout;    
+        totalROIPaid += allocatedRoiFromClaim;    
+    
+        require(usdt.transfer(msg.sender, netPayout), "Payout failed");    
+        require(usdt.transfer(treasuryWallet, serviceCharge), "Service charge transfer failed");    
+    
+        emit WithdrawLog(msg.sender, totalAvailable, netPayout, serviceCharge, block.timestamp);    
+    }    
+    
+    // --- INTERNAL DISPATCHERS ---    
+    function _payDirectBonus(address _ref, uint256 _amount) internal {    
+        uint256 directBonus = (_amount * DIRECT_BPS) / 10000;    
+        uint256 mapCap = users[_ref].totalDeposited * INCOME_CAP_MULT;    
+    
+        // FIXED: Cap check based on totalEarned + what's already pending in wallet to avoid overflow bypass    
+        uint256 currentAllocated = users[_ref].totalEarned + users[_ref].availableIncomes + getClaimableROI(_ref);    
+            
+        if (currentAllocated < mapCap) {    
+            if (currentAllocated + directBonus > mapCap) {    
+                directBonus = mapCap - currentAllocated;    
+            }    
+            users[_ref].availableIncomes += directBonus;    
+            users[_ref].directIncome += directBonus;    
+            // REMOVED: u.totalEarned += directBonus; (Moved strictly to withdraw)    
+            totalDirectPaid += directBonus;    
+            emit DirectBonusCredited(msg.sender, _ref, directBonus);    
+        }    
+    }    
+    
+    function _updateBinaryVolume(address _currentParent, uint256 _amount, bool isLeft) internal {    
+        address current = _currentParent;    
+        bool leftFlow = isLeft;    
+    
+        while (current != address(0)) {    
+            if (leftFlow) {    
+                users[current].leftVolume += _amount;    
+                users[current].totalLeftVolume += _amount;    
+            } else {    
+                users[current].rightVolume += _amount;    
+                users[current].totalRightVolume += _amount;    
+            }    
+    
+            _calculateBinaryMatch(current);    
+    
+            address next = users[current].parent;    
+            if (next != address(0)) {    
+                leftFlow = (users[next].leftNode == current);    
+            }    
+            current = next;    
+        }    
+    }    
+    
+    function _calculateBinaryMatch(address _user) internal {    
+        User storage u = users[_user];    
+        uint256 mapCap = u.totalDeposited * INCOME_CAP_MULT;    
+    
+        // FIXED: Cap protection based on real-time current total exposure (Withdrawn + Wallet Balance)    
+        uint256 currentAllocated = u.totalEarned + u.availableIncomes + getClaimableROI(_user);    
+    
+        if (u.leftVolume > 0 && u.rightVolume > 0 && currentAllocated < mapCap) {    
+            uint256 matchAmount = u.leftVolume < u.rightVolume ? u.leftVolume : u.rightVolume;    
+            uint256 binaryBonus = (matchAmount * BINARY_BPS) / 10000;    
+    
+            if (currentAllocated + binaryBonus > mapCap) {    
+                binaryBonus = mapCap - currentAllocated;    
+            }    
+    
+            u.leftVolume -= matchAmount;    
+            u.rightVolume -= matchAmount;    
+            u.availableIncomes += binaryBonus;    
+            u.binaryIncome += binaryBonus;    
+            // REMOVED: u.totalEarned += binaryBonus; (Moved strictly to withdraw)    
+            totalBinaryPaid += binaryBonus;    
+    
+            emit BinaryBonusCredited(_user, binaryBonus, u.leftVolume, u.rightVolume);    
+        }    
+    }    
+    
+    // --- VIEW INTERFACES ---    
+    function _calculateSingleDepositROI(DepositRecord memory dep) internal view returns (uint256) {    
+        if (!dep.active) return 0;    
+        uint256 endTime = dep.start + (ROI_DAYS * 1 days);    
+        uint256 effectiveBlockTime = block.timestamp > endTime ? endTime : block.timestamp;    
+            
+        if (effectiveBlockTime > dep.lastClaim) {    
+            uint256 duration = effectiveBlockTime - dep.lastClaim;    
+            uint256 dailyShare = (dep.amount * ROI_BPS) / 10000;    
+            return (dailyShare * duration) / 1 days;    
+        }    
+        return 0;    
+    }    
+    
+    function getClaimableROI(address _user) public view returns (uint256 totalROI) {    
+        DepositRecord[] memory deposits = userDeposits[_user];    
+        for (uint256 i = 0; i < deposits.length; i++) {    
+            totalROI += _calculateSingleDepositROI(deposits[i]);    
+        }    
+            
+        uint256 mapCap = users[_user].totalDeposited * INCOME_CAP_MULT;    
+        // FIXED: Clamps ROI calculation dynamically against total allocated assets to prevent cap leak    
+        uint256 currentAllocated = users[_user].totalEarned + users[_user].availableIncomes;    
+            
+        if (currentAllocated + totalROI > mapCap) {    
+            totalROI = mapCap > currentAllocated ? mapCap - currentAllocated : 0;    
+        }    
+    }    
+    
+    function getTreeNode(address user) external view returns (address parent, address left, address right, address referrer) {    
+        User memory u = users[user];    
+        return (u.parent, u.leftNode, u.rightNode, u.referrer);    
+    }    
+    
+    function getTotalIncome(address user) external view returns(uint256) {    
+    User memory u = users[user];    
+    return u.roiIncome + u.directIncome + u.binaryIncome;    
+}    
+    
+    function getWalletBalance(address user) external view returns(uint256) {    
+        return users[user].availableIncomes + getClaimableROI(user);    
+    }    
+    
+    function getDashboardStats(address _user) external view returns (    
+    uint256[7] memory earnings, // withdrawnEarned, roiIncome, directIncome, binaryIncome, walletBalance, totalWithdrawn, liveClaimableROI    
+    uint256[6] memory volumes,    
+    uint256[4] memory counts,    
+    uint256[3] memory limits    
+) {    
+        User memory u = users[_user];    
+        uint256 claimableRoi = getClaimableROI(_user);    
+        uint256 mapCap = u.totalDeposited * INCOME_CAP_MULT;    
+    
+        // FIXED: totalEarned tracks withdrawn amount exactly as per text specification    
+        uint256 liveTotalEarned = u.totalEarned;    
+        if(liveTotalEarned > mapCap) liveTotalEarned = mapCap;    
+    
+        earnings = [liveTotalEarned, u.roiIncome, u.directIncome, u.binaryIncome, (claimableRoi + u.availableIncomes), u.totalWithdrawn, claimableRoi];    
+        volumes = [u.totalDeposited, u.activeDeposits, u.leftVolume, u.rightVolume, u.totalLeftVolume, u.totalRightVolume];    
+        counts = [u.directCount, u.leftTeamCount, u.rightTeamCount, (u.leftTeamCount + u.rightTeamCount)];    
+            
+        uint256 rem = mapCap > liveTotalEarned ? mapCap - liveTotalEarned : 0;    
+        uint256 pct = mapCap > 0 ? (liveTotalEarned * 10000) / mapCap : 0;    
+        limits = [mapCap, rem, pct];    
+    }    
+    
+    function getAdminStats() external view returns (    
+        uint256 _totalMembers, uint256 _activeMembers, uint256 _totalDeposits,    
+        uint256 _totalWithdrawals, uint256 _totalROIPaid, uint256 _totalDirectPaid,    
+        uint256 _totalBinaryPaid, uint256 _totalBusinessVolume    
+    ) {    
+        return (membersList.length, activeMembersCount, totalDeposits, totalWithdrawals, totalROIPaid, totalDirectPaid, totalBinaryPaid, totalBusinessVolume);    
+    }    
+    
+    function getDepositHistory(address _user) external view returns (DepositRecord[] memory) {    
+        return userDeposits[_user];    
+    }    
+    
+    // --- ADMINISTRATIVE ACTIONS ---    
+    function configureSystem(    
+        uint256 _minDepUnit, uint256 _minWithUnit, uint256 _roiDays, uint256 _roiBps,     
+        uint256 _directBps, uint256 _binaryBps, uint256 _mult, uint256 _serviceBps    
+    ) external onlyOwner {    
+        MIN_DEPOSIT = _minDepUnit * tokenUnit;    
+        MIN_WITHDRAWAL = _minWithUnit * tokenUnit;    
+        ROI_DAYS = _roiDays;    
+        ROI_BPS = _roiBps;    
+        DIRECT_BPS = _directBps;    
+        BINARY_BPS = _binaryBps;    
+        INCOME_CAP_MULT = _mult;    
+        SERVICE_CHARGE_BPS = _serviceBps;    
+    }    
+    
+    function setWallets(address _treasury) external onlyOwner {    
+        treasuryWallet = _treasury;    
+    }    
+    
+    function emergencyWithdrawToken(address _token, address _to, uint256 _amount) external onlyOwner {    
+        IERC20(_token).transfer(_to, _amount);    
+    }    
+    
+    function pause() external onlyOwner { _pause(); }    
+    function unpause() external onlyOwner { _unpause(); }    
+}  
